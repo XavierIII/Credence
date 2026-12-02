@@ -1,0 +1,169 @@
+openapi: 3.0.3
+info:
+  title: Credence API
+  version: 0.1.0
+  description: |
+    Checkout, delegated payment, mandates, reporting and webhooks for agentic commerce.
+    Reference implementation; field-level schemas for checkout objects follow the ACP specs and are abbreviated here.
+    Business declines return 200 with an error message in `messages`; transport and contract errors return 4xx/5xx.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearer: []
+paths:
+  /v1/sandbox/onboard:
+    post:
+      summary: Create an isolated sandbox tenant (sandbox environment only)
+      security: []
+      responses:
+        '201': { description: Tenant with agent and admin API keys and magic test cards }
+  /.well-known/ucp:
+    get:
+      summary: Discovery profile with endpoints, payment handler and merchant signing keys
+      security: []
+      responses:
+        '200': { description: Profile }
+  /checkout_sessions:
+    post:
+      summary: Create a checkout session
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CreateRequest' } } } }
+      responses:
+        '201': { description: Session, content: { application/json: { schema: { $ref: '#/components/schemas/CheckoutSession' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /checkout_sessions/{id}:
+    parameters: [{ $ref: '#/components/parameters/SessionId' }]
+    get:
+      summary: Retrieve a session
+      responses:
+        '200': { description: Session, content: { application/json: { schema: { $ref: '#/components/schemas/CheckoutSession' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Update buyer, address, fulfillment option or items
+      responses:
+        '200': { description: Session, content: { application/json: { schema: { $ref: '#/components/schemas/CheckoutSession' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /checkout_sessions/{id}/complete:
+    post:
+      summary: Complete with a delegated-payment token and optional AP2 mandates
+      description: Requires `Idempotency-Key`. A concurrent attempt on the same session returns 409 `complete_in_progress`.
+      parameters: [{ $ref: '#/components/parameters/SessionId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CompleteRequest' } } } }
+      responses:
+        '200': { description: Session; a decline appears as an error entry in `messages` }
+        default: { $ref: '#/components/responses/Error' }
+  /checkout_sessions/{id}/cancel:
+    post:
+      summary: Cancel a session
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200': { description: Session }
+        default: { $ref: '#/components/responses/Error' }
+  /checkout_sessions/{id}/evidence:
+    get:
+      summary: Hash-chained evidence entries for a session
+      parameters: [{ $ref: '#/components/parameters/SessionId' }]
+      responses:
+        '200': { description: List of evidence entries }
+  /checkout_sessions/{id}/review:
+    post:
+      summary: Approve or reject a session held for review (admin)
+      parameters: [{ $ref: '#/components/parameters/SessionId' }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [decision], properties: { decision: { type: string, enum: [approve, reject] } } } } }
+      responses:
+        '200': { description: Session }
+  /agentic_commerce/delegate_payment:
+    post:
+      summary: Exchange card data and an allowance for a single-use scoped token
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/DelegatePaymentRequest' } } } }
+      responses:
+        '201': { description: Token (`id`) with creation time }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/reports/transactions:
+    get:
+      summary: Transaction report in minor units and basis points (admin)
+      responses:
+        '200': { description: Summary and breakdowns }
+  /v1/webhook_endpoint:
+    put:
+      summary: Register the webhook endpoint and signing secret (admin)
+      responses:
+        '200': { description: Registered }
+  /v1/webhook_events:
+    get:
+      summary: Delivery state of webhook events (admin)
+      responses:
+        '200': { description: Events }
+  /v1/trusted_user_keys:
+    put:
+      summary: Trust a user public key (JWK) for mandate verification (admin)
+      responses:
+        '200': { description: Trusted }
+  /mpp/market-snapshot:
+    get:
+      summary: Example paid resource using the Payment HTTP authentication scheme
+      security: []
+      responses:
+        '200': { description: Resource, headers: { Payment-Receipt: { schema: { type: string } } } }
+        '402': { description: Challenge in WWW-Authenticate, content: { application/problem+json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /healthz: { get: { summary: Liveness, security: [], responses: { '200': { description: ok } } } }
+  /readyz: { get: { summary: Readiness; 503 while draining, security: [], responses: { '200': { description: ready }, '503': { description: draining } } } }
+  /metrics: { get: { summary: Prometheus metrics (admin outside sandbox), responses: { '200': { description: text } } } }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  parameters:
+    SessionId: { name: id, in: path, required: true, schema: { type: string } }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Required on complete, review and delegate_payment. 1-255 chars. Same key and body replays; same key with a different body is 422; in flight is 409. 5xx and 429 are not cached.
+      schema: { type: string, maxLength: 255 }
+  responses:
+    Error:
+      description: Typed error. Every response carries a `Request-Id` header.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      required: [type, code, message]
+      properties:
+        type: { type: string }
+        code: { type: string }
+        message: { type: string }
+        param: { type: string, description: JSON path of the offending field }
+    CreateRequest:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { type: object, required: [id, quantity], properties: { id: { type: string }, quantity: { type: integer, minimum: 1 } } } }
+        buyer: { type: object }
+        fulfillment_address: { type: object }
+    CompleteRequest:
+      type: object
+      required: [payment_data]
+      properties:
+        payment_data: { type: object, required: [token, provider], properties: { token: { type: string }, provider: { type: string } } }
+        ap2: { type: object, properties: { checkout_mandate: { type: string }, payment_mandate: { type: string } } }
+    DelegatePaymentRequest:
+      type: object
+      required: [payment_method, allowance]
+      properties:
+        payment_method: { type: object }
+        allowance: { type: object, description: 'max_amount (integer, minor units), currency, checkout_session_id, merchant_id, expires_at' }
+        risk_signals: { type: array, items: { type: object } }
+    CheckoutSession:
+      type: object
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [not_ready_for_payment, ready_for_payment, completed, canceled, expired] }
+        currency: { type: string }
+        line_items: { type: array, items: { type: object } }
+        totals: { type: array, items: { type: object } }
+        messages: { type: array, items: { type: object } }
+        order: { type: object, nullable: true }
+        ap2: { type: object, description: 'merchant_authorization: detached JWS over the canonical checkout' }
